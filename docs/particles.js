@@ -1,15 +1,14 @@
 'use strict';
 
-// Sample the silhouettes once. The canvas is idle until a gesture, resize or
-// theme change, even if the tab stays open all day.
+// Sample each silhouette once. Only draw during interaction and settling.
 (() => {
-  const canvas = document.getElementById('particles');
-  const ctx = canvas.getContext('2d');
-  if (!ctx || !window.Path2D || !window.ResizeObserver) return;
+  let canvas = document.getElementById('particles');
+  if (!window.Path2D || !window.ResizeObserver) return;
   const model = document.getElementById('model');
   const choices = [...document.querySelectorAll('#shapes button')];
   const names = ['麦伴小猫', '充电上限', '菜单栏'];
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  const mouse = matchMedia('(any-hover: hover) and (any-pointer: fine)');
   const outlines = [
     document.querySelector('#cat path').getAttribute('d'),
     'M19 25H74Q84 25 84 35V41H88Q93 41 93 46V54Q93 59 88 59H84V65Q84 75 74 75H19Q9 75 9 65V35Q9 25 19 25Z',
@@ -106,24 +105,122 @@
     return cache[index];
   }
 
-  let index = 0, yaw = -.23, pitch = -.09, frame = 0;
-  let changing = false;
+  // Upload the point cloud on shape changes only. The same rotation matrix
+  // drives the software fallback on browsers with WebGL disabled.
+  function gpuRenderer(gl) {
+    const program = gl.createProgram();
+    function attach(type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+      gl.deleteShader(shader);
+    }
+    attach(gl.VERTEX_SHADER, `
+      attribute vec4 point;
+      uniform mat3 rotation;
+      uniform vec4 view;
+      uniform vec4 tint;
+      varying lowp vec4 color;
+      varying mediump float diameter;
+      void main() {
+        vec3 p = rotation * point.xyz;
+        float k = view.y * 230.0 / (230.0 - p.z);
+        diameter = max(0.83, point.w * k);
+        vec2 pos = (p.xy * k + diameter * 0.5) / view.x + vec2(0.51, view.z);
+        gl_Position = vec4(pos * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+        gl_PointSize = diameter + 2.0;
+        color = vec4(tint.rgb, tint.a * (1.0 + clamp(p.z * 0.009, -0.32, 0.20) * view.w));
+      }
+    `);
+    attach(gl.FRAGMENT_SHADER, `
+      precision mediump float;
+      varying lowp vec4 color;
+      varying mediump float diameter;
+      void main() {
+        vec2 offset = abs(gl_PointCoord - 0.5) * (diameter + 2.0);
+        vec2 coverage = clamp(0.5 * diameter + 0.5 - offset, 0.0, min(1.0, diameter));
+        gl_FragColor = vec4(color.rgb, color.a * coverage.x * coverage.y);
+      }
+    `);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    gl.useProgram(program);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const rotation = gl.getUniformLocation(program,'rotation');
+    const view = gl.getUniformLocation(program,'view');
+    const tint = gl.getUniformLocation(program,'tint');
+    const point = gl.getAttribLocation(program,'point');
+    gl.enableVertexAttribArray(point);
+    const buffers = palette[0].map(() => gl.createBuffer());
+    const colors = palette.map(theme => theme.map(hex =>
+      new Float32Array(hex.slice(1).match(/../g).map(pair => parseInt(pair,16)/255))));
+    let current;
+    return (groups, theme, matrix, width, unit, center, hover) => {
+      gl.viewport(0,0,width,width);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniformMatrix3fv(rotation,false,matrix);
+      gl.uniform4f(view,width,unit,center,hover);
+      groups.forEach((g,i) => {
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffers[i]);
+        if (current !== groups) gl.bufferData(gl.ARRAY_BUFFER,g,gl.STATIC_DRAW);
+        gl.vertexAttribPointer(point,4,gl.FLOAT,false,0,0);
+        gl.uniform4fv(tint,colors[theme][i]);
+        gl.drawArrays(gl.POINTS,0,g.length/4);
+      });
+      current = groups;
+    };
+  }
+
+  const gl = canvas.getContext('webgl',{ antialias:false,depth:false,powerPreference:'low-power' });
+  let render = gl && gpuRenderer(gl);
+  let ctx;
+  function useCanvas() {
+    if (gl) {
+      const replacement = canvas.cloneNode(false);
+      canvas.replaceWith(replacement);
+      canvas = replacement;
+    }
+    render = null;
+    ctx = canvas.getContext('2d');
+  }
+  if (!render) useCanvas();
+  else canvas.addEventListener('webglcontextlost', () => { useCanvas(); draw(); }, {once:true});
+  if (!render && !ctx) return;
+
+  const homeYaw = -.23, homePitch = -.09;
+  const clamp = (x, max) => Math.max(-max, Math.min(max,x));
+  let yaw = homeYaw, pitch = homePitch, restYaw = yaw, restPitch = pitch;
+  let index = 0, changing = false, frame = 0, lastTime = 0;
+  let drag, moved = false, pointer, phase = 0, lift = 0;
+  const matrix = new Float32Array(9);
   function draw(fast = false) {
-    const dark = document.documentElement.dataset.theme === 'dark';
-    const p = palette[dark ? 1 : 0];
+    const theme = document.documentElement.dataset.theme === 'dark' ? 1 : 0;
     const width = canvas.width;
     const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(pitch), sx = Math.sin(pitch);
-    const roll = index === 0 ? -.105 : -.13, cr = Math.cos(roll), sr = Math.sin(roll);
-    const unit = width / 105;
+    const roll = (index === 0 ? -.105 : -.13) + .055 * (yaw - homeYaw);
+    const cr = Math.cos(roll), sr = Math.sin(roll);
+    // Columns of Rz(roll) Rx(pitch) Ry(yaw), before perspective division.
+    matrix.set([
+      cy*cr - sy*sx*sr, cy*sr + sy*sx*cr, -sy*cx,
+      -cx*sr, cx*cr, sx,
+      sy*cr + cy*sx*sr, sy*sr - cy*sx*cr, cy*cx
+    ]);
+    const unit = width / 105 * (1 + lift * .028);
+    const center = (index ? .50 : .484) - lift * (.009 + .006 * Math.sin(phase * 2));
+    const groups = sample(index);
+    if (render) return render(groups,theme,matrix,width,unit,center,lift);
     ctx.clearRect(0,0,width,width);
-    sample(index).forEach((g, color) => {
-      ctx.fillStyle = p[color];
-      for (let i=0; i<g.length; i+=fast ? 12 : 4) {
-        const x = g[i]*cy + g[i+2]*sy, z = -g[i]*sy + g[i+2]*cy;
-        const y = g[i+1]*cx - z*sx;
-        const k = unit * 230 / (230 - (g[i+1]*sx + z*cx));
-        const r = Math.max(.83, g[i+3]*k*(fast ? 1.55 : 1));
-        ctx.fillRect(width*.51 + (x*cr-y*sr)*k, width*(index ? .50 : .484) + (y*cr+x*sr)*k,r,r);
+    groups.forEach((g, color) => {
+      ctx.fillStyle = palette[theme][color];
+      for (let i=0; i<g.length; i+=fast ? 8 : 4) {
+        const x = g[i], y = g[i+1], z = g[i+2];
+        const depth = matrix[2]*x + matrix[5]*y + matrix[8]*z;
+        const k = unit * 230 / (230-depth);
+        const r = Math.max(.83,g[i+3]*k*(fast ? 1.4 : 1));
+        ctx.fillRect(width*.51 + (matrix[0]*x+matrix[3]*y+matrix[6]*z)*k,
+          width*center + (matrix[1]*x+matrix[4]*y+matrix[7]*z)*k,r,r);
       }
     });
   }
@@ -134,16 +231,87 @@
     draw();
     model.querySelector('.fallback').style.display = 'none';
   }
+
+  // Keep the last manual orientation separate from temporary hover offsets.
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(animate);
+  }
+  function animate(now) {
+    frame = 0;
+    if (drag) { draw(true); return; }
+    const elapsed = lastTime ? now - lastTime : 16;
+    // For a stationary pointer, the slow drift only needs 30 frames per second.
+    const drifting = pointer && now - pointer.time > 480;
+    if (lastTime && elapsed < (render && !drifting ? 15 : 31)) return schedule();
+    lastTime = now;
+    const dt = Math.min(elapsed,50) / 1000;
+    let targetYaw = restYaw, targetPitch = restPitch;
+    if (pointer) {
+      phase += dt * 1.05;
+      // Preserve the direction of the cursor at the extremes of the artwork.
+      const sway = .38 - .26 * Math.abs(pointer.x);
+      targetYaw = clamp(restYaw + .10 + pointer.x * .70 + sway * Math.sin(phase), 1.22);
+      targetPitch = clamp(restPitch - pointer.y * .34 + .10 * Math.cos(phase), .78);
+    }
+    const follow = 1 - Math.exp(-dt * 9);
+    yaw += (targetYaw - yaw) * follow;
+    pitch += (targetPitch - pitch) * follow;
+    lift += ((pointer ? 1 : 0) - lift) * follow;
+    if (!pointer && lift < .004 && Math.abs(yaw-restYaw)+Math.abs(pitch-restPitch) < .002) {
+      resetHover();
+      return;
+    }
+    draw(true);
+    schedule();
+  }
+  function resetHover() {
+    cancelAnimationFrame(frame);
+    frame = lastTime = lift = 0;
+    pointer = null;
+    yaw = restYaw;
+    pitch = restPitch;
+    draw();
+  }
+  function followPointer(e) {
+    if (drag || e.pointerType !== 'mouse' || e.buttons || !mouse.matches || motion.matches) return;
+    const box = model.getBoundingClientRect();
+    if (!pointer) phase = .76;
+    pointer = {
+      x:clamp(2 * (e.clientX-box.left)/box.width - 1,1),
+      y:clamp(2 * (e.clientY-box.top)/box.height - 1,1),
+      time:performance.now()
+    };
+    schedule();
+  }
+  function leave() {
+    if (!pointer) return;
+    pointer = null;
+    if (!drag) schedule();
+  }
+  function stop() {
+    if (!frame && !drag && !pointer && !lift) return;
+    drag = null;
+    resetHover();
+  }
+  model.addEventListener('pointerenter',followPointer);
+  model.addEventListener('pointerleave',leave);
+  window.addEventListener('blur',stop);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
+  motion.addEventListener('change',stop);
+  mouse.addEventListener('change',stop);
+  new IntersectionObserver(entries => { if (!entries[0].isIntersecting) stop(); }).observe(model);
+
   function select(next) {
     if (changing || index === next) return;
     const replace = () => {
       index = next;
-      yaw = -.23;
-      pitch = -.09;
+      restYaw = homeYaw;
+      restPitch = homePitch;
+      if (!pointer) resetHover();
+      else { draw(); schedule(); }
       document.getElementById('shape-number').textContent = '0' + (index+1);
       document.getElementById('shape-name').textContent = names[index];
       choices.forEach((b,i) => b.setAttribute('aria-pressed',i === index));
-      draw();
     };
     if (motion.matches || !canvas.animate) return replace();
     changing = true;
@@ -156,7 +324,6 @@
     };
   }
   choices.forEach((b,i) => b.addEventListener('click', () => select(i)));
-  let drag, moved = false;
   model.addEventListener('pointerdown', e => {
     if (!e.isPrimary || e.button !== 0) return;
     model.setPointerCapture(e.pointerId);
@@ -164,33 +331,37 @@
     moved = false;
   });
   model.addEventListener('pointermove', e => {
-    if (!drag || drag.id !== e.pointerId) return;
+    if (!drag) return followPointer(e);
+    if (drag.id !== e.pointerId) return;
     const dx = e.clientX-drag.x, dy = e.clientY-drag.y;
     if (!moved && Math.hypot(dx,dy)<5) return;
     moved = true;
-    yaw = Math.max(-1.22,Math.min(1.22, drag.yaw + dx * .009));
-    pitch = Math.max(-.78,Math.min(.78, drag.pitch - dy * .007));
-    if (!frame) frame = requestAnimationFrame(() => {frame=0;draw(true);});
+    yaw = clamp(drag.yaw + dx * .009,1.22);
+    pitch = clamp(drag.pitch - dy * .007,.78);
+    schedule();
   });
   function end(e) {
     if (!drag || drag.id !== e.pointerId) return;
     drag = null;
     if (moved) {
-      cancelAnimationFrame(frame);
-      frame = 0;
-      draw();
+      restYaw = yaw;
+      restPitch = pitch;
+      pointer = null;
     }
+    if (pointer || lift) schedule();
+    else resetHover();
   }
   model.addEventListener('pointerup',end);
   model.addEventListener('pointercancel',end);
+  model.addEventListener('lostpointercapture',end);
   model.addEventListener('click', e => {
     if (!moved || e.detail === 0) select((index+1) % names.length);
   });
   model.addEventListener('keydown', e => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();
-      yaw = Math.min(1.22, Math.max(-1.22, yaw + (e.key === 'ArrowRight' ? .16 : -.16)));
-      draw();
+      restYaw = clamp(restYaw + (e.key === 'ArrowRight' ? .16 : -.16),1.22);
+      resetHover();
     }
   });
   fit();
