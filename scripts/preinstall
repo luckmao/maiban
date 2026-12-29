@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+# Full installation only. The UI update has no scripts.
+[ "$3" = / ] || exit 1
+support='/Library/Application Support/Charge80'
+for p in "$support" "$support/config.json" /Library/Logs/Charge80 /Library/Logs/Charge80/daemon.log /Library/LaunchDaemons/local.charge80.daemon.plist; do
+  if [ -L "$p" ]; then echo "Refusing symlink: $p" >&2; exit 1; fi
+done
+if [ "$(/usr/bin/stat -f %u /dev/console)" -lt 501 ]; then
+  echo 'A desktop user must be logged in.' >&2
+  exit 1
+fi
+# Never stop or remove another product during installation.
+if /bin/launchctl print system/com.apphousekitchen.aldente-pro.helper >/dev/null 2>&1 ||
+   /usr/bin/pgrep -x AlDente >/dev/null; then
+  echo 'AlDente is running. Resolve the charging-controller conflict before installing Charge80.' >&2
+  exit 1
+fi
+if /bin/launchctl print system/local.charge80.daemon >/dev/null 2>&1; then
+  /bin/launchctl bootout system/local.charge80.daemon
+fi

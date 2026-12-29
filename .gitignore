@@ -1,0 +1,13 @@
+/.build/
+/.swiftpm/
+/build/
+/artifacts/
+/design/
+/output/
+/.playwright-cli/
+.DS_Store
+._*
+.env
+.env.*
+*.p12
+*.mobileprovision

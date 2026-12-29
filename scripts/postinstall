@@ -1,0 +1,48 @@
+#!/bin/bash
+set -euo pipefail
+support='/Library/Application Support/Charge80'
+daemon=/Library/LaunchDaemons/local.charge80.daemon.plist
+# Preserve the original socket owner on a full reinstall by another administrator.
+owner=$(/usr/bin/plutil -extract EnvironmentVariables.CHARGE80_OWNER_UID raw -o - "$daemon" 2>/dev/null || true)
+if ! [[ "$owner" =~ ^[0-9]+$ ]]; then owner=$(/usr/bin/stat -f %u /dev/console); fi
+if [ "$owner" -lt 501 ]; then echo 'A desktop user must be logged in.' >&2; exit 1; fi
+/usr/sbin/chown root:wheel "$support"
+/bin/chmod 755 "$support"
+/usr/bin/install -d -o root -g wheel -m 755 /Library/Logs/Charge80
+# The payload never contains a config. Create defaults only on first install.
+if [ ! -e "$support/config.json" ]; then
+  umask 077
+  cat > "$support/config.json" <<'CONFIG'
+{"limit":80,"lowerLimitDelta":2,"preventIdleSleep":false,"disableChargingPreSleep":true,"preventSystemSleep":false,"preventSleepOnAdapterDisable":false,"allowNonRootAccess":false,"adapterMode":false,"controlMagSafeLED":"disabled"}
+CONFIG
+fi
+/usr/sbin/chown root:wheel "$support/config.json"
+/bin/chmod 600 "$support/config.json"
+cat > "$daemon" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>local.charge80.daemon</string>
+<key>ProgramArguments</key><array><string>$support/batt</string><string>daemon</string><string>--daemon-socket</string><string>/var/run/charge80.sock</string><string>--config</string><string>$support/config.json</string><string>--log-level</string><string>warn</string></array>
+<key>EnvironmentVariables</key><dict><key>CHARGE80_OWNER_UID</key><string>$owner</string></dict>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>10</integer>
+<key>Umask</key><integer>63</integer>
+<key>StandardOutPath</key><string>/Library/Logs/Charge80/daemon.log</string>
+<key>StandardErrorPath</key><string>/Library/Logs/Charge80/daemon.log</string>
+</dict></plist>
+PLIST
+/usr/sbin/chown root:wheel /Library/LaunchDaemons/local.charge80.daemon.plist
+/bin/chmod 644 /Library/LaunchDaemons/local.charge80.daemon.plist
+if /bin/launchctl bootstrap system "$daemon"; then
+  for i in {1..15}; do
+    if "$support/batt" --daemon-socket /var/run/charge80.sock status --json >/dev/null 2>&1; then exit 0; fi
+    /bin/sleep 1
+  done
+fi
+# Do not leave an unresponsive controller installed and claim success.
+/bin/launchctl bootout system/local.charge80.daemon || true
+"$support/charge80-hardware" restore || true
+echo 'Charge80 backend did not start; installation requires diagnosis.' >&2
+exit 1
